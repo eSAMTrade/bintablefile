@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=77", "Cython>=3.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bintablefile"
+version = "3.0.0"
+description = "Binary Table File - efficient binary file format to store and retrieve tabular data"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "andrei.suiu/marian.rusu" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.13.0",
+    "pandas>=0.23.0",
+    "pydantic>=1.6",
+    "pyxtension>=1.12",
+    "msgpack>=1.0",
+    # streamerate 1.2.7+ uses enum.StrEnum, which Python 3.10 lacks
+    "streamerate<1.2.7; python_version < '3.11'",
+]
+
+[project.urls]
+Homepage = "https://github.com/eSAMTrade/bintablefile"
+Repository = "https://github.com/eSAMTrade/bintablefile"
+
+[dependency-groups]
+dev = [
+    "cython>=3.1",
+    "flake8",
+    "pydantic>=2.0.0",
+    "python-idzip>=0.3.6",
+]
+
+[tool.setuptools]
+packages = ["bintablefile"]
+
+[tool.setuptools.package-data]
+bintablefile = ["bintablefile.pyx"]
+
+[tool.uv]
+# The default editable finder resolves "bintablefile" to the source directory instead of the compiled extension
+config-settings-package = { bintablefile = { editable_mode = "compat" } }
+# Rebuild the editable install when the extension source changes
+cache-keys = [{ file = "pyproject.toml" }, { file = "setup.py" }, { file = "bintablefile/*.pyx" }]
+
+# The committed uv.lock must resolve on CI, so a user-level mirror must not replace PyPI
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
+
+[tool.cibuildwheel]
+build = "cp31{0,1,2,3,4,5}-* cp31{4,5}t-*"
+# pandas publishes no wheels for 32-bit targets
+archs = ["auto64"]
+test-sources = ["tests"]
+test-requires = ["python-idzip>=0.3.6", "cython>=3.1"]
+test-command = "python -m unittest discover -s tests -v"

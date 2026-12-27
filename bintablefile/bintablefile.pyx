@@ -1,11 +1,15 @@
-# cython: language_level=3, boundscheck=False, binding=False, wraparound=False, initializedcheck=False, cdivision=True, c_string_type=bytes, c_string_encoding=ascii, nonecheck=False, overflowcheck=False
+# cython: language_level=3, boundscheck=False, binding=False, wraparound=False, initializedcheck=False, cdivision=True, c_string_type=bytes, c_string_encoding=ascii, nonecheck=False, overflowcheck=False, freethreading_compatible=True
 
 import gzip
 import io
 import itertools
+import operator
 import struct
-from contextlib import contextmanager
-from decimal import Decimal
+import sys
+import threading
+from collections.abc import Sequence
+from contextlib import ExitStack, contextmanager, suppress
+from decimal import Context, Decimal, MAX_EMAX, MAX_PREC, MIN_EMIN
 from pathlib import Path
 from typing import (
     IO, Iterable,
@@ -18,13 +22,12 @@ from typing import (
     TypeVar,
     Dict,
     Type,
-    NamedTuple, List)
+    NamedTuple, List, SupportsIndex)
 
 import cython
 import msgpack
 import numpy as np
 import pandas as pd
-from libc.stdlib cimport malloc
 from libc.string cimport memcpy
 
 try:
@@ -39,6 +42,9 @@ _K = TypeVar('_K')
 RecType = TypeVar("RecType", int, Decimal, float, bool, np.int64, np.float64, np.bool_)
 RecTypeType = Union[Type[int], Type[float], Type[Decimal], Type[bool], Type[np.int64], Type[np.int8], Type[np.float64], Type[np.bool_]]
 Record = Tuple[RecType, ...]
+
+# Shared by threads: scaleb() is exact in it, so it raises no flags
+_EXACT_CONTEXT = Context(prec=MAX_PREC, Emax=MAX_EMAX, Emin=MIN_EMIN)
 
 def open_by_extension(file: Path, *args, **kwargs) -> IO:
     if not isinstance(file, Path):
@@ -59,7 +65,7 @@ def create_stream_opener(stream: io.BytesIO) -> Callable[[Any, ...], IO]:
         writeable = False
         if 'a' in mode_set:
             validate(frozenset('rw').isdisjoint(mode_set), f"Invalid mode {mode}", ValueError)
-            stream.seek(io.SEEK_END)
+            stream.seek(0, io.SEEK_END)
             writeable = True
         elif 'w' in mode_set:
             stream.seek(0)
@@ -185,12 +191,12 @@ class _Header(BaseModel):
         return header
 
 
-class BinTableFile(list):
+class BinTableFile(Sequence):
     """
     Binary Table File format - is basically a typed CSV, but binary and indexed,
         supporting only a subset of the types: int, float, bool, Decimal.
     The table is backed by a file on disk, and is NOT memory-mapped.
-    This class just interfaces the reading/writing of the file through a `list` interface.
+    This class just interfaces the reading/writing of the file through a read-only sequence interface, plus append, extend and truncate.
     All the data is indexed and can be accessed as the list of records, where each record is a tuple of values.
     It's main purpose are big files that don't fit into memory, or the file that are read partially.
     It can efficiently slice through the file and read just last N records, or just the first N records.
@@ -250,9 +256,12 @@ class BinTableFile(list):
 
         self._fpath = fpath
         self._opener = opener
-        self._fh = None
+        self._lock = threading.RLock()  # append() calls flush(), truncate() calls len()
+        self._is_stored = columns is None or record_format is None  # stored header is known
+        self._is_torn = False  # a failed write could not be undone
+        self._truncations = 0
         self._record_size = self._header.record_size
-        self._buf_size = self._record_size * (buf_size // self._record_size)
+        self._buf_size = self._record_size * max(1, buf_size // self._record_size)
         self._buffer = bytearray()
 
     @staticmethod
@@ -292,7 +301,7 @@ class BinTableFile(list):
 
             header = _Header(columns=columns, types=decoded_types, record_size=record_size,
                              records_nr=records_nr, metadata_size=meta_sz)
-            return header, header_sz, header_data
+            return header, header_sz, header_data[:header_sz]
 
     @property
     def columns(self) -> Tuple[str]:
@@ -313,17 +322,18 @@ class BinTableFile(list):
 
     @property
     def metadata(self) -> Optional[Dict[str, Any]]:
-        if self._encoded_metadata is None:
-            if self._header.metadata_size == 0:
-                self._encoded_metadata = b''
-            else:
-                with self._opener(self._fpath, mode="rb") as file:
-                    file.seek(self._header_sz)
-                    self._encoded_metadata = file.read(self._header.metadata_size)
-                    validate(len(self._encoded_metadata) == self._header.metadata_size, "Metadata size mismatch",
-                             ValueError)
-                    self._metadata = msgpack.unpackb(self._encoded_metadata, raw=False)
-        return self._metadata
+        with self._lock:
+            if self._encoded_metadata is None:
+                if self._header.metadata_size == 0:
+                    self._encoded_metadata = b''
+                else:
+                    with self._opener(self._fpath, mode="rb") as file:
+                        file.seek(self._header_sz)
+                        encoded_metadata = file.read(self._header.metadata_size)
+                        validate(len(encoded_metadata) == self._header.metadata_size, "Metadata size mismatch", ValueError)
+                        self._metadata = msgpack.unpackb(encoded_metadata, raw=False)
+                        self._encoded_metadata = encoded_metadata
+            return self._metadata
 
     @staticmethod
     def _compute_record_size_in_bytes(record_format: Tuple[RecTypeType, ...]) -> PositiveInt:
@@ -343,7 +353,7 @@ class BinTableFile(list):
     @classmethod
     def _to_18prec_parts(cls, high_prec_decimal: Decimal) -> Tuple[int, int]:
         fp = cls.DECIMAL_STORE_PREC - high_prec_decimal.adjusted() - 1
-        scaled_int = round(high_prec_decimal.scaleb(fp))
+        scaled_int = round(high_prec_decimal.scaleb(fp, _EXACT_CONTEXT))
         return scaled_int, fp
 
     @classmethod
@@ -391,7 +401,7 @@ class BinTableFile(list):
                 index += 8
             elif issubclass(_type, Decimal):
                 scaled_int, fp = struct.unpack_from("qb", buffer, index)
-                d = Decimal(scaled_int).scaleb(-fp)
+                d = Decimal(scaled_int).scaleb(-fp, _EXACT_CONTEXT)
                 items.append(d)
                 index += 9
             else:
@@ -399,25 +409,56 @@ class BinTableFile(list):
 
         return tuple(items)
 
-    def _buffered_read_records(self, f) -> Generator[bytes, None, None]:
+    def _has_stored_bytes(self) -> bool:
+        with self._opener(self._fpath, mode="rb") as f:
+            return bool(f.read(1))
+
+    def _adopt_stored_layout(self) -> None:
+        """Call with the lock held. The stored header can differ in length from the one built from explicit columns."""
+        # Not parsed when identical to ours: it can't be for columns declared with a subclass of int, float or Decimal
+        with self._opener(self._fpath, mode="rb") as f:
+            if f.read(self._header_sz) == self._header_data:
+                self._data_start_idx = self._header_sz + self._header.metadata_size
+                self._is_stored = True
+                return
+        header, header_sz, _ = self._read_header(self._fpath, self._opener)
+        # Per column: joined formats can't tell (int, np.int8) from (Decimal,)
+        stored = [self._build_pack_format((t,)) for t in header.types]
+        own = [self._build_pack_format((t,)) for t in self._record_format]
+        validate(stored == own, f"{self._fpath!s} has different column types", ValueError)
+        self._data_start_idx = header_sz + header.metadata_size
+        self._is_stored = True
+
+    def _open_for_read(self) -> IO:
+        """Call with the lock held."""
+        if not self._is_stored and self._has_stored_bytes():
+            self._adopt_stored_layout()
+        return self._opener(self._fpath, mode="rb")
+
+    def _read_block(self, f, position, size, truncations) -> bytes:
+        with self._lock:
+            validate(truncations == self._truncations, f"{self._fpath!s} was truncated during iteration", RuntimeError)
+            f.seek(position)
+            return f.read(size)
+
+    def _buffered_read_records(self, f, position, truncations) -> Generator[bytes, None, None]:
         while True:
-            buffer = f.read(self._buf_size)
+            buffer = self._read_block(f, position, self._buf_size, truncations)
             if not buffer:
                 break
+            position += len(buffer)
             for i in range(0, len(buffer), self._record_size):
                 next_record = buffer[i: i + self._record_size]
                 yield next_record
 
     def _itr(self) -> Generator[Tuple[RecType], None, None]:
-        validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
-        with self._opener(self._fpath, mode="rb") as f:
-            self._fh = f
-            # Pass header
-            f.seek(self._data_start_idx)
-            for rec_bytes in self._buffered_read_records(f):
+        with ExitStack() as stack:
+            with self._lock:
+                f = stack.enter_context(self._open_for_read())
+                position, truncations = self._data_start_idx, self._truncations
+            for rec_bytes in self._buffered_read_records(f, position, truncations):
                 next_record = self.bytes_as_record(rec_bytes)
                 yield next_record
-        self._fh = None
 
     def __iter__(self) -> Iterator[_K]:
         return iter(self._itr())
@@ -430,17 +471,19 @@ class BinTableFile(list):
 
     def __getitem__(self, i: Union[slice, int]) -> Union[Tuple[RecType, ...], Iterator[Tuple[RecType, ...]]]:
         if isinstance(i, slice):
+            validate(i.step is None or i.step > 0, "slice step must be positive; use reversed()", ValueError)
             return self.__getslice(i.start, i.stop, i.step)
         else:
-            validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
-            with self._opener(self._fpath, mode="rb") as f:
+            i = operator.index(i)
+            with self._lock, self._open_for_read() as f:
                 if i < 0:
-                    file_len = self._get_len(f)
-                    i += file_len
-                seek_pos = self._record_size * i + self._header_sz
-                f.seek(seek_pos, io.SEEK_SET)
+                    i += self._get_len(f)
+                validate(i >= 0, "index out of range", IndexError)
+                f.seek(self._record_size * i + self._data_start_idx, io.SEEK_SET)
                 rec = f.read(self._record_size)
-                return self.bytes_as_record(rec)
+            validate(rec, "index out of range", IndexError)
+            validate(len(rec) == self._record_size, f"The file {self._fpath} is corrupted", IOError)
+            return self.bytes_as_record(rec)
 
     def _get_len(self, f) -> int:
         """ Returns number of records in this file. """
@@ -448,51 +491,46 @@ class BinTableFile(list):
             return self._header.records_nr
 
         f.seek(0, io.SEEK_END)
-        file_sz = f.tell() - self._header_sz - self._header.metadata_size
+        file_sz = f.tell() - self._data_start_idx
         validate(file_sz % self._record_size == 0, f"The file {self._fpath} is corrupted", IOError)
         return file_sz // self._record_size
 
     def __getslice(
             self, start: Optional[int] = None, stop: Optional[int] = None, step: Optional[int] = None
     ) -> Generator[Tuple[RecType, ...], None, None]:
-        validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
-        if step is None:
-            step = 1
-        if start is None:
-            start = 0
         record_size: cython.int = self._record_size
-        with self._opener(self._fpath, mode="rb") as f:
-            self._fh = f
-            seek_pos = record_size * start + self._header_sz
-            if stop is None:
-                stop = self._get_len(f)
-            elif stop < 0:
-                stop += self._get_len(f)
-            f.seek(seek_pos, io.SEEK_SET)
-            remained_records: cython.int = stop - start
-            i: cython.int = 0
-            optimal_buf_n_rec: cython.int = 1 + self._buf_size // record_size
+        with ExitStack() as stack:
+            with self._lock:
+                f = stack.enter_context(self._open_for_read())
+                truncations = self._truncations
+                needs_len = stop is None or stop < 0 or (start is not None and start < 0)  # length of a .gz is expensive
+                records_nr = self._get_len(f) if needs_len else sys.maxsize
+                start, stop, step = slice(start, stop, step).indices(records_nr)
+                seek_pos = record_size * start + self._data_start_idx
+            remained_records: cython.longlong = stop - start
+            i: cython.longlong = 0
+            optimal_buf_n_rec: cython.longlong = 1 + self._buf_size // record_size
 
-            max_buf: cython.int
+            max_buf: cython.longlong
             while remained_records > 0:
                 if optimal_buf_n_rec > remained_records:
                     optimal_buf_n_rec = remained_records
                 max_buf = record_size * optimal_buf_n_rec
                 remained_records -= optimal_buf_n_rec
-                buffer = f.read(max_buf)
+                buffer = self._read_block(f, seek_pos, max_buf, truncations)
+                if not buffer:
+                    break
+                seek_pos += max_buf
                 col_nas = self._decode_buffer_to_nas(data=buffer)
                 for rec in zip(*col_nas):
                     if i % step == 0:
                         yield tuple(rec)
                     i += 1
 
-            self._fh = None
-
     def __len__(self) -> int:
         if self._header.records_nr != -1:
             return self._header.records_nr
-        validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
-        with self._opener(self._fpath, mode="rb") as f:
+        with self._lock, self._open_for_read() as f:
             file_len = self._get_len(f)
             return file_len
 
@@ -501,6 +539,8 @@ class BinTableFile(list):
         return self
 
     def extend(self, records: Iterable[Record]):
+        if records is self:
+            records = list(self)  # appending while iterating itself would never end
         for record in records:
             self.append(record)
 
@@ -511,36 +551,108 @@ class BinTableFile(list):
         """
         validate(self._header.records_nr == -1, "Cannot append to a file with fixed length")
         chunk = self._record_as_bytes(record)
-        self._buffer += chunk
-        if len(self._buffer) >= self._buf_size:
-            self.flush()
+        # Not `with`: in this hot path it cost about 15% more time per append than acquire/release
+        self._lock.acquire()
+        try:
+            self._buffer += chunk
+            if len(self._buffer) >= self._buf_size:
+                try:
+                    self.flush()
+                except BaseException:
+                    del self._buffer[-len(chunk):]  # append() raised, so the record is not accepted
+                    raise
+        finally:
+            self._lock.release()
         return record
 
-    def truncate(self, n: int) -> None:
+    def __getstate__(self):
+        # A lock can't be copied; pending records stay with the original, or both tables would store them
+        with self._lock:
+            return {**self.__dict__, "_lock": None, "_buffer": bytearray(), "_namedtuple_class_value": None}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+
+    def truncate(self, n: SupportsIndex) -> None:
         """
         Truncates the file and let to remain first n records.
         If the file has less than n records, does nothing.
         """
         validate(self._header.records_nr == -1, "Cannot append to a file with fixed length")
-        if n >= len(self):
-            return
-        seek_pos = self._record_size * n + self._header_sz
-        with self._opener(self._fpath, mode="r+") as f:
-            f.truncate(seek_pos)
+        n = operator.index(n)
+        validate(n >= 0, "Can't truncate to a negative number of records", ValueError)
+        with self._lock:
+            if n >= len(self):
+                return
+            seek_pos = self._record_size * n + self._data_start_idx
+            self._truncations += 1
+            with self._opener(self._fpath, mode="r+") as f:
+                f.truncate(seek_pos)
+
+    def _find_content(self) -> bool:
+        """Call with the lock held. Returns whether flush() must append to existing content."""
+        if self._is_stored:
+            with suppress(OSError):  # one stat(): a separate exists() could be outdated by then
+                if self._fpath.stat().st_size > 0:
+                    return True
+        try:
+            has_content = self._has_stored_bytes()
+        except FileNotFoundError:
+            has_content = False
+        except Exception:
+            # A write-only opener, or one with its own error for a missing object: decide by the path.
+            # An empty file is not content: an undone first write leaves one behind.
+            return self._is_stored or (self._fpath.exists() and self._fpath.stat().st_size > 0)
+        if has_content and not self._is_stored:
+            self._adopt_stored_layout()
+        self._is_stored = has_content
+        return has_content
+
+    def _get_append_position(self, f) -> int:
+        """Returns 0 if unknown: compressed handles count from their own start, some handles have no tell()."""
+        try:
+            end = f.tell()
+        except (AttributeError, NotImplementedError, OSError):
+            return 0
+        data_size = end - self._data_start_idx
+        is_aligned = data_size >= 0 and data_size % self._record_size == 0
+        validate(end == 0 or not self._is_stored or is_aligned, f"The file {self._fpath} is corrupted", IOError)
+        return end
 
     def flush(self):
-        do_add_header = not self._fpath.exists()
-        mode = "wb" if do_add_header else "ab"
-        validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
         validate(self._header.records_nr == -1, "Cannot write to a file with fixed length")
-        with self._opener(self._fpath, mode=mode) as f:
-            if do_add_header:
-                f.write(self._header_data)
-                validate(self._encoded_metadata is not None,
-                         f"File {self._fpath!s} can't be found, but expecting to exist")
-                f.write(self._encoded_metadata)
-            f.write(self._buffer)
-        self._buffer = bytearray()
+        with self._lock:
+            validate(not self._is_torn, f"A failed write left {self._fpath!s} in an unknown state", IOError)
+            has_content = self._find_content()
+            validate(has_content or self._encoded_metadata is not None,
+                     f"File {self._fpath!s} can't be found, but expecting to exist")
+            end = 0
+            try:
+                with self._opener(self._fpath, mode="ab" if has_content else "wb") as f:
+                    if has_content:
+                        end = self._get_append_position(f)
+                    self._is_torn = True
+                    if not has_content:
+                        f.write(self._header_data)
+                        f.write(self._encoded_metadata)
+                    f.write(self._buffer)
+            except BaseException:
+                if self._is_torn and (end or not has_content):
+                    with suppress(Exception):
+                        with self._opener(self._fpath, mode="rb+" if has_content else "wb") as f:
+                            if has_content:
+                                f.seek(end)
+                                # Any other bytes belong to another writer, so they stay and the table stays torn
+                                validate(self._buffer.startswith(f.read()))
+                                f.truncate(end)
+                        self._is_torn = False
+                raise
+            self._is_torn = False
+            if not has_content:
+                self._data_start_idx = self._header_sz + self._header.metadata_size
+                self._is_stored = True
+            self._buffer = bytearray()
 
     @staticmethod
     def _build_pack_format(record_format: Tuple[RecTypeType, ...]) -> str:
@@ -582,6 +694,7 @@ class BinTableFile(list):
         """
         Saves pandas DataFrame as BinaryRecordFile
         """
+        validate(buf_size > 0, "buf_size must be positive", ValueError)
         columns = tuple(df.columns)
         record_format = tuple(t.type for t in df.dtypes)
         format = cls._build_pack_format(record_format)
@@ -614,9 +727,8 @@ class BinTableFile(list):
 
     def as_df(self) -> pd.DataFrame:
         # read whole file to memory
-        validate(self._fh is None, f"The BinaryRecordFile {self._fpath!s} is already opened.")
-        with self._opener(self._fpath, mode="rb") as f:
-            self._fh = f
+        validate(len(set(self._columns)) == len(self._columns), "Duplicate column names", ValueError)
+        with self._lock, self._open_for_read() as f:
             # Pass header
             f.seek(self._data_start_idx)
             data = f.read()
@@ -636,14 +748,14 @@ class BinTableFile(list):
 
     def _decode_buffer_to_nas(self, data: bytes) -> List[np.ndarray]:
         index: cython.int = 0
-        item_sz: cython.int
+        item_sz: cython.Py_ssize_t
         col_idx: cython.int
         cdef biggest_item_size = self._record_structure.biggest_item_size
         sizes: np.ndarray = self._record_structure.sizes
         start_idxes: np.ndarray = self._record_structure.start_idxes
-        records_nr: cython.int = len(data) // self._record_size
+        records_nr: cython.Py_ssize_t = len(data) // self._record_size
         nr_columns: cython.int = len(self._columns)
-        cdef unsigned char * c_col_bytes = <unsigned char *> malloc(biggest_item_size * records_nr)
+        c_col_bytes = bytearray(biggest_item_size * records_nr)
         col_nas: List[np.ndarray] = []
         for col_idx in range(nr_columns):
             item_sz = sizes[col_idx]
@@ -662,11 +774,11 @@ class BinTableFile(list):
 @cython.inline
 @cython.boundscheck(False)
 @cython.wraparound(False)
-cpdef void _populate_column(unsigned char[] c_col_bytes, unsigned char[] data, item_sz: cython.int,
-                            records_nr: cython.int, start_idx: cython.int, record_size: cython.int):
+cpdef void _populate_column(unsigned char[] c_col_bytes, unsigned char[] data, item_sz: cython.Py_ssize_t,
+                            records_nr: cython.Py_ssize_t, start_idx: cython.Py_ssize_t, record_size: cython.Py_ssize_t):
     with nogil:
-        i: cython.int = 0
-        item_idx: cython.int = 0
+        i: cython.Py_ssize_t = 0
+        item_idx: cython.Py_ssize_t = 0
         for i in range(records_nr):
             item_idx = i * record_size + start_idx
             memcpy(c_col_bytes + i * item_sz, data + item_idx, item_sz)

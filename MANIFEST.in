@@ -1,0 +1,2 @@
+# Cython output is regenerated from the .pyx at build time
+global-exclude *.c
